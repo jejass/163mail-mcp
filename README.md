@@ -2,11 +2,12 @@
 
 一个最小可用的 163 邮箱 MCP 服务，使用 Go + Rod 通过真实浏览器自动化访问 [https://mail.163.com](https://mail.163.com)。
 
-当前实现了 3 个核心工具：
+当前实现了 4 个核心工具：
 
 - `login`
 - `check_login_status`
 - `send_mail`
+- `send_mail_with_big_attachment`
 
 ## 功能概览
 
@@ -45,6 +46,34 @@
 6. 点击“发送”
 7. 等待 `#sucAnimIcon.suc-anim-icon.had-finish-anim`
 8. 返回发送成功信息
+
+### send_mail_with_big_attachment
+
+发送带本地大附件的邮件，参数要求：
+
+- `to`：收件人，不能为空
+- `subject`：主题，不能为空
+- `content`：正文，不能为空
+- `attachment_paths`：本地附件路径数组，不能为空
+- 最多支持 5 个附件
+- 单个附件大小不能超过 500MB
+
+发送流程：
+
+1. 打开 163 邮箱页面
+2. 检查是否已登录
+3. 如果未登录，优先尝试环境变量自动登录
+4. 点击“写信”
+5. 填写收件人、主题、正文
+6. 向页面中的 `input[type="file"]` 注入本地附件路径
+7. 持续等待附件上传和扫描完成
+8. 点击“发送”
+9. 返回发送成功信息
+
+说明：
+
+- `attachment_paths` 建议传绝对路径
+- 大附件上传和网易侧扫描可能持续较长时间，服务端会在上传阶段持续轮询等待
 
 ## 登录策略
 
@@ -216,6 +245,28 @@ curl http://127.0.0.1:18061/healthz
   "id": 2,
   "method": "tools/list",
   "params": {}
+}
+```
+
+### send_mail_with_big_attachment
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 3,
+  "method": "tools/call",
+  "params": {
+    "name": "send_mail_with_big_attachment",
+    "arguments": {
+      "to": "foo@example.com;bar@example.com",
+      "subject": "带附件测试",
+      "content": "这是正文",
+      "attachment_paths": [
+        "/absolute/path/report.pdf",
+        "/absolute/path/archive.tar"
+      ]
+    }
+  }
 }
 ```
 

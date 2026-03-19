@@ -62,6 +62,37 @@ func toolsListResult() map[string]any {
 					"required": []string{"to", "subject", "content"},
 				},
 			},
+			{
+				"name":        "send_mail_with_big_attachment",
+				"description": "发送带本地大附件的邮件。支持最多 5 个附件，每个附件不超过 500MB。",
+				"inputSchema": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"to": map[string]any{
+							"type":        "string",
+							"description": "收件人邮箱，支持多人，多个邮箱用分号分隔。",
+						},
+						"subject": map[string]any{
+							"type":        "string",
+							"description": "邮件主题，不能为空。",
+						},
+						"content": map[string]any{
+							"type":        "string",
+							"description": "邮件正文，不能为空。",
+						},
+						"attachment_paths": map[string]any{
+							"type":        "array",
+							"description": "本地附件绝对路径列表，最多 5 个文件，每个文件不超过 500MB。",
+							"items": map[string]any{
+								"type": "string",
+							},
+							"minItems": 1,
+							"maxItems": 5,
+						},
+					},
+					"required": []string{"to", "subject", "content", "attachment_paths"},
+				},
+			},
 		},
 	}
 }
@@ -72,7 +103,7 @@ func (s *MCPServer) handleToolCall(r *http.Request, rawParams json.RawMessage) (
 		return nil, &JSONRPCError{Code: -32602, Message: fmt.Sprintf("invalid tool params: %v", err)}
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), toolCallTimeout(params.Name))
 	defer cancel()
 
 	switch params.Name {
@@ -107,8 +138,27 @@ func (s *MCPServer) handleToolCall(r *http.Request, rawParams json.RawMessage) (
 			return toolErrorResult(err), nil
 		}
 		return toolTextResult(msg), nil
+	case "send_mail_with_big_attachment":
+		var input SendMailWithBigAttachmentInput
+		if err := decodeToolArguments(params.Arguments, &input); err != nil {
+			return toolErrorResult(err), nil
+		}
+		msg, err := s.service.SendMailWithBigAttachment(ctx, input)
+		if err != nil {
+			return toolErrorResult(err), nil
+		}
+		return toolTextResult(msg), nil
 	default:
 		return nil, &JSONRPCError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", params.Name)}
+	}
+}
+
+func toolCallTimeout(name string) time.Duration {
+	switch name {
+	case "send_mail_with_big_attachment":
+		return 45 * time.Minute
+	default:
+		return 90 * time.Second
 	}
 }
 

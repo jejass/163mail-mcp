@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -19,8 +20,11 @@ import (
 
 const mail163URL = "https://mail.163.com"
 const (
-	envMailUsername = "MAIL163_USERNAME"
-	envMailPassword = "MAIL163_PASSWORD"
+	envMailUsername          = "MAIL163_USERNAME"
+	envMailPassword          = "MAIL163_PASSWORD"
+	maxBigAttachmentCount    = 5
+	maxBigAttachmentSize     = 500 * 1024 * 1024
+	bigAttachmentWaitTimeout = 45 * time.Minute
 )
 
 type MailServiceConfig struct {
@@ -194,15 +198,9 @@ func (s *MailService) SendMail(ctx context.Context, input SendMailInput) (string
 	}
 	s.logStep("send_mail", "mail content filled")
 
-	s.logStep("send_mail", "finding send button")
-	sendButton, err := s.findSpanByText(ctx, page, "span.nui-btn-text", "发送", 15*time.Second)
-	if err != nil {
-		return "", fmt.Errorf("find send button: %w", err)
-	}
-
 	s.logStep("send_mail", "clicking send button")
-	if err := sendButton.Click(proto.InputMouseButtonLeft, 1); err != nil {
-		return "", fmt.Errorf("click send button: %w", err)
+	if err := s.clickSendButtonLocked(ctx, page, "send_mail"); err != nil {
+		return "", err
 	}
 
 	s.logStep("send_mail", "waiting for success confirmation")
@@ -213,10 +211,371 @@ func (s *MailService) SendMail(ctx context.Context, input SendMailInput) (string
 	return fmt.Sprintf("邮件发送成功，收件人: %s，主题: %s", normalizedInput.To, normalizedInput.Subject), nil
 }
 
+func (s *MailService) SendMailWithBigAttachment(ctx context.Context, input SendMailWithBigAttachmentInput) (string, error) {
+	normalizedMailInput, normalizedAttachments, err := normalizeAndValidateSendMailWithBigAttachmentInput(input)
+	if err != nil {
+		return "", err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.logStep("send_mail_with_big_attachment", "preparing current browser session")
+	page, err := s.openFreshPageLocked()
+	if err != nil {
+		return "", err
+	}
+
+	s.logStep("send_mail_with_big_attachment", "opening 163 mail page")
+	if err := ensureMailPage(page); err != nil {
+		return "", err
+	}
+
+	s.logStep("send_mail_with_big_attachment", "checking login status")
+	status, err := s.checkLoginStatusLocked(ctx, page)
+	if err != nil {
+		return "", err
+	}
+	if !status.LoggedIn {
+		s.logStep("send_mail_with_big_attachment", "current session is not logged in, trying auto login")
+		autoLoggedIn, _, autoErr := s.tryAutoLoginLocked(ctx, page)
+		if autoErr != nil {
+			return "", autoErr
+		}
+		if !autoLoggedIn {
+			return "", errors.New("未登录，请先调用 login。若已配置环境变量，会优先自动登录；否则请在浏览器中手动登录。")
+		}
+
+		s.logStep("send_mail_with_big_attachment", "re-checking login status after auto login")
+		status, err = s.checkLoginStatusLocked(ctx, page)
+		if err != nil {
+			return "", err
+		}
+		if !status.LoggedIn {
+			return "", errors.New("自动登录后仍未登录成功，请先调用 login 或在浏览器中手动登录。")
+		}
+	}
+
+	if err := s.composeMailLocked(ctx, page, normalizedMailInput, "send_mail_with_big_attachment"); err != nil {
+		return "", err
+	}
+
+	s.logStep("send_mail_with_big_attachment", "uploading attachment files")
+	if err := s.uploadBigAttachmentsLocked(ctx, page, normalizedAttachments); err != nil {
+		return "", err
+	}
+
+	s.logStep("send_mail_with_big_attachment", "clicking send button")
+	if err := s.clickSendButtonLocked(ctx, page, "send_mail_with_big_attachment"); err != nil {
+		return "", err
+	}
+
+	s.logStep("send_mail_with_big_attachment", "waiting for success confirmation")
+	if _, err := s.waitElement(ctx, page, "svg#sucAnimIcon.suc-anim-icon.had-finish-anim", 20*time.Second); err != nil {
+		return "", fmt.Errorf("wait success confirmation: %w", err)
+	}
+
+	return fmt.Sprintf(
+		"邮件发送成功，收件人: %s，主题: %s，附件数: %d",
+		normalizedMailInput.To,
+		normalizedMailInput.Subject,
+		len(normalizedAttachments),
+	), nil
+}
+
 func (s *MailService) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.resetSessionLocked()
+}
+
+func (s *MailService) composeMailLocked(ctx context.Context, page *rod.Page, input SendMailInput, flow string) error {
+	s.logStep(flow, "waiting for compose button")
+	composeSpan, err := s.waitElement(ctx, page, "li.js-component-component.ra0.mD0 span.oz0", 20*time.Second)
+	if err != nil {
+		return fmt.Errorf("wait compose button: %w", err)
+	}
+	s.logStep(flow, "clicking compose button")
+	if err := composeSpan.Click(proto.InputMouseButtonLeft, 1); err != nil {
+		return fmt.Errorf("click compose button: %w", err)
+	}
+
+	s.logStep(flow, "waiting for recipient input")
+	recipientInput, err := s.waitElement(ctx, page, `input.nui-editableAddr-ipt[aria-label*="收件人地址输入框"]`, 20*time.Second)
+	if err != nil {
+		return fmt.Errorf("wait recipient input: %w", err)
+	}
+	if err := recipientInput.SelectAllText(); err != nil {
+		s.cfg.Logger.Printf("select recipient text: %v", err)
+	}
+	if err := recipientInput.Input(input.To); err != nil {
+		return fmt.Errorf("fill recipients: %w", err)
+	}
+	s.logStep(flow, "recipient filled")
+
+	s.logStep(flow, "waiting for subject input")
+	subjectInput, err := s.waitElement(ctx, page, `input[id$="_subjectInput"], input.nui-ipt-input[maxlength="256"]`, 15*time.Second)
+	if err != nil {
+		return fmt.Errorf("wait subject input: %w", err)
+	}
+	if err := subjectInput.SelectAllText(); err != nil {
+		s.cfg.Logger.Printf("select subject text: %v", err)
+	}
+	if err := subjectInput.Input(input.Subject); err != nil {
+		return fmt.Errorf("fill subject: %w", err)
+	}
+	s.logStep(flow, "subject filled")
+
+	s.logStep(flow, "filling mail content")
+	if err := s.fillEditorContentLocked(ctx, page, input.Content); err != nil {
+		return err
+	}
+	s.logStep(flow, "mail content filled")
+	return nil
+}
+
+func (s *MailService) uploadBigAttachmentsLocked(ctx context.Context, page *rod.Page, attachmentPaths []string) error {
+	fileInput, err := s.waitElement(ctx, page, `input.O0[type="file"][multiple]`, 20*time.Second)
+	if err != nil {
+		return fmt.Errorf("wait attachment input: %w", err)
+	}
+
+	if err := fileInput.SetFiles(attachmentPaths); err != nil {
+		return fmt.Errorf("set attachment files: %w", err)
+	}
+
+	if err := s.waitForAttachmentUploadSuccessLocked(ctx, page, attachmentPaths); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *MailService) waitForAttachmentUploadSuccessLocked(ctx context.Context, page *rod.Page, attachmentPaths []string) error {
+	fileNames := make([]string, 0, len(attachmentPaths))
+	for _, path := range attachmentPaths {
+		fileNames = append(fileNames, filepath.Base(path))
+	}
+
+	uploadCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		uploadCtx, cancel = context.WithTimeout(ctx, bigAttachmentWaitTimeout)
+		defer cancel()
+	}
+
+	s.logStep("send_mail_with_big_attachment", "waiting for attachment upload completion")
+	lastProgressLogAt := time.Time{}
+	poll := 0
+	for {
+		poll++
+		select {
+		case <-uploadCtx.Done():
+			return fmt.Errorf("wait attachment upload completion: %w", uploadCtx.Err())
+		default:
+		}
+
+		s.logStep("send_mail_with_big_attachment", fmt.Sprintf("attachment upload poll #%d started", poll))
+
+		pageStateStartedAt := time.Now()
+		pageState, pageStateErr := collectAttachmentPageDebugState(page)
+		if pageStateErr != nil {
+			s.logStep(
+				"send_mail_with_big_attachment",
+				fmt.Sprintf("attachment upload poll #%d page-state warning after %s: %v", poll, time.Since(pageStateStartedAt).Truncate(time.Millisecond), pageStateErr),
+			)
+		} else {
+			s.logStep(
+				"send_mail_with_big_attachment",
+				fmt.Sprintf("attachment upload poll #%d page-state after %s: %s", poll, time.Since(pageStateStartedAt).Truncate(time.Millisecond), pageState),
+			)
+		}
+
+		inspectStartedAt := time.Now()
+		uploadedCount, snapshot, err := inspectAttachmentUploadState(page, fileNames)
+		if err != nil {
+			s.logStep(
+				"send_mail_with_big_attachment",
+				fmt.Sprintf("attachment upload poll #%d inspect warning after %s: %v", poll, time.Since(inspectStartedAt).Truncate(time.Millisecond), err),
+			)
+		} else {
+			s.logStep(
+				"send_mail_with_big_attachment",
+				fmt.Sprintf("attachment upload poll #%d inspect after %s: uploaded=%d/%d, state=%s", poll, time.Since(inspectStartedAt).Truncate(time.Millisecond), uploadedCount, len(fileNames), snapshot),
+			)
+		}
+
+		if err == nil && uploadedCount == len(fileNames) {
+			s.logStep(
+				"send_mail_with_big_attachment",
+				fmt.Sprintf("all %d attachment(s) uploaded, final_state=%s", uploadedCount, snapshot),
+			)
+			return nil
+		}
+		if err == nil && time.Since(lastProgressLogAt) >= 2*time.Second {
+			s.logStep(
+				"send_mail_with_big_attachment",
+				fmt.Sprintf("attachment upload progress: uploaded=%d/%d, state=%s", uploadedCount, len(fileNames), snapshot),
+			)
+			lastProgressLogAt = time.Now()
+		}
+		if err != nil && time.Since(lastProgressLogAt) >= 2*time.Second {
+			s.logStep("send_mail_with_big_attachment", fmt.Sprintf("inspect attachment upload state warning: %v", err))
+			lastProgressLogAt = time.Now()
+		}
+
+		errorScanStartedAt := time.Now()
+		msg, msgErr := detectAttachmentUploadError(page)
+		if msgErr != nil {
+			s.logStep(
+				"send_mail_with_big_attachment",
+				fmt.Sprintf("attachment upload poll #%d error-scan warning after %s: %v", poll, time.Since(errorScanStartedAt).Truncate(time.Millisecond), msgErr),
+			)
+		} else {
+			s.logStep(
+				"send_mail_with_big_attachment",
+				fmt.Sprintf("attachment upload poll #%d error-scan after %s: %s", poll, time.Since(errorScanStartedAt).Truncate(time.Millisecond), displayValue(strings.TrimSpace(msg), "<empty>")),
+			)
+		}
+		if msgErr == nil && strings.TrimSpace(msg) != "" {
+			return errors.New(msg)
+		}
+
+		s.logStep("send_mail_with_big_attachment", fmt.Sprintf("attachment upload poll #%d sleeping for 1500ms", poll))
+		time.Sleep(1500 * time.Millisecond)
+	}
+}
+
+func (s *MailService) clickSendButtonLocked(ctx context.Context, page *rod.Page, flow string) error {
+	sendButton, err := s.findSendButton(ctx, page, 15*time.Second)
+	if err != nil {
+		return fmt.Errorf("find send button: %w", err)
+	}
+
+	if err := sendButton.ScrollIntoView(); err != nil {
+		s.logStep(flow, fmt.Sprintf("scroll send button warning: %v", err))
+	}
+
+	if err := sendButton.Click(proto.InputMouseButtonLeft, 1); err == nil {
+		s.logStep(flow, "send button clicked via rod click")
+		return nil
+	}
+
+	s.logStep(flow, "rod click on send button failed, trying js click")
+	if err := clickElementByJS(sendButton); err != nil {
+		return fmt.Errorf("click send button: %w", err)
+	}
+
+	s.logStep(flow, "send button clicked via js click")
+	return nil
+}
+
+func (s *MailService) findSendButton(ctx context.Context, page *rod.Page, timeout time.Duration) (*rod.Element, error) {
+	selectors := []string{
+		`div[role="button"]`,
+		`div.js-component-button`,
+		`span.nui-btn-text`,
+		`button`,
+		`a`,
+	}
+
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+		}
+
+		for _, selector := range selectors {
+			elements, err := page.Elements(selector)
+			if err != nil {
+				continue
+			}
+
+			for _, el := range elements {
+				text, textErr := el.Text()
+				if textErr != nil {
+					continue
+				}
+				if strings.TrimSpace(text) != "发送" {
+					continue
+				}
+
+				clickable, findErr := nearestClickableSendButton(el)
+				if findErr != nil || clickable == nil {
+					continue
+				}
+
+				visible, visErr := clickable.Visible()
+				if visErr == nil && visible {
+					return clickable, nil
+				}
+			}
+		}
+
+		time.Sleep(300 * time.Millisecond)
+	}
+
+	return nil, errors.New(`element with text "发送" not found`)
+}
+
+func nearestClickableSendButton(el *rod.Element) (*rod.Element, error) {
+	current := el
+	for range 6 {
+		if current == nil {
+			return nil, nil
+		}
+
+		tagName, err := current.Eval(`() => (this.tagName || "").toLowerCase()`)
+		if err != nil {
+			return nil, err
+		}
+		role, err := current.Attribute("role")
+		if err != nil {
+			return nil, err
+		}
+		className, err := current.Attribute("class")
+		if err != nil {
+			return nil, err
+		}
+
+		tag := strings.TrimSpace(tagName.Value.Str())
+		classes := ""
+		if className != nil {
+			classes = *className
+		}
+
+		if tag == "button" || tag == "a" || (role != nil && *role == "button") || strings.Contains(classes, "js-component-button") {
+			return current, nil
+		}
+
+		parent, parentErr := current.Parent()
+		if parentErr != nil {
+			return nil, parentErr
+		}
+		current = parent
+	}
+
+	return el, nil
+}
+
+func clickElementByJS(el *rod.Element) error {
+	_, err := el.Eval(`() => {
+		const fireMouseSequence = (node) => {
+			for (const type of ["mouseover", "mousedown", "mouseup", "click"]) {
+				node.dispatchEvent(new MouseEvent(type, {
+					bubbles: true,
+					cancelable: true,
+					view: window
+				}));
+			}
+		};
+
+		fireMouseSequence(this);
+		this.click();
+		return true;
+	}`)
+	return err
 }
 
 func (s *MailService) ensurePageLocked() (*rod.Page, error) {
@@ -1073,6 +1432,214 @@ func detectErrorTextOnPage(page *rod.Page) (string, error) {
 	return result.Value.Str(), nil
 }
 
+func inspectAttachmentUploadState(page *rod.Page, fileNames []string) (int, string, error) {
+	result, err := page.Eval(`(fileNames) => {
+		const items = Array.from(document.querySelectorAll('div[id$="_attachContent"] > div, div#attachContent > div, div.bs0 div.G0'));
+		const summaries = [];
+		let uploadedCount = 0;
+		const doneKeywords = ["上传完成", "已上传", "上传成功"];
+		const uploadingKeywords = ["扫描中", "上传中", "已完成", "%", "处理中", "转换中"];
+		const errorKeywords = ["失败", "错误", "异常", "超限", "无法", "不能"];
+
+		for (const item of items) {
+			const title = (item.getAttribute("title") || "").trim();
+			const nameNode = item.querySelector('.o0');
+			const nameText = (nameNode?.textContent || "").trim();
+			const text = (item.textContent || "").replace(/\s+/g, " ").trim();
+			let phase = "pending";
+			if (doneKeywords.some(keyword => text.includes(keyword))) {
+				phase = "done";
+			} else if (errorKeywords.some(keyword => text.includes(keyword))) {
+				phase = "error";
+			} else if (uploadingKeywords.some(keyword => text.includes(keyword))) {
+				phase = "uploading";
+			}
+			summaries.push({
+				title,
+				name: nameText,
+				text,
+				phase
+			});
+		}
+
+		for (const fileName of fileNames) {
+			const matched = summaries.find((item) => {
+				const sameName = item.title === fileName || item.name === fileName || item.text.includes(fileName);
+				return sameName && item.phase === "done";
+			});
+			if (matched) {
+				uploadedCount++;
+			}
+		}
+
+		return JSON.stringify({
+			uploadedCount,
+			items: summaries
+		});
+	}`, fileNames)
+	if err != nil {
+		return 0, "", err
+	}
+
+	raw := strings.TrimSpace(result.Value.Str())
+	if raw == "" {
+		return 0, "no-attachment-items", nil
+	}
+
+	type attachmentItemSnapshot struct {
+		Title string `json:"title"`
+		Name  string `json:"name"`
+		Text  string `json:"text"`
+		Phase string `json:"phase"`
+	}
+	type attachmentSnapshot struct {
+		UploadedCount int                      `json:"uploadedCount"`
+		Items         []attachmentItemSnapshot `json:"items"`
+	}
+
+	var snapshot attachmentSnapshot
+	if err := json.Unmarshal([]byte(raw), &snapshot); err != nil {
+		return 0, raw, nil
+	}
+
+	if len(snapshot.Items) == 0 {
+		return snapshot.UploadedCount, "no-attachment-items", nil
+	}
+
+	parts := make([]string, 0, len(snapshot.Items))
+	for _, item := range snapshot.Items {
+		name := item.Name
+		if name == "" {
+			name = item.Title
+		}
+		if name == "" {
+			name = "<unknown>"
+		}
+
+		text := item.Text
+		if len(text) > 120 {
+			text = text[:120] + "..."
+		}
+		parts = append(parts, fmt.Sprintf("%s [%s] => %s", name, item.Phase, text))
+	}
+
+	return snapshot.UploadedCount, strings.Join(parts, " | "), nil
+}
+
+func collectAttachmentPageDebugState(page *rod.Page) (string, error) {
+	info, infoErr := page.Info()
+	url := "<unknown>"
+	if infoErr == nil && strings.TrimSpace(info.URL) != "" {
+		url = info.URL
+	}
+
+	result, err := page.Eval(`() => {
+		const textOf = (selector) => {
+			return Array.from(document.querySelectorAll(selector))
+				.map((node) => (node.textContent || "").replace(/\s+/g, " ").trim())
+				.filter(Boolean)
+				.slice(0, 5);
+		};
+
+		return JSON.stringify({
+			readyState: document.readyState,
+			title: document.title || "",
+			iframeCount: document.querySelectorAll("iframe").length,
+			fileInputCount: document.querySelectorAll('input.O0[type="file"][multiple], input[type="file"][multiple]').length,
+			attachAreaCount: document.querySelectorAll('div[id$="_attachArea"], div.bs0').length,
+			attachContentCount: document.querySelectorAll('div[id$="_attachContent"] > div, div#attachContent > div, div.bs0 div.G0').length,
+			progressTexts: textOf('div[id$="_attachProgress"], .cH0'),
+			hintTexts: textOf('div[id$="_attachArea"] .M0, div.bs0 .M0'),
+			bodyTextSample: ((document.body && document.body.innerText) || "").replace(/\s+/g, " ").trim().slice(0, 300)
+		});
+	}`)
+	if err != nil {
+		if infoErr != nil {
+			return "", fmt.Errorf("page info error: %v; eval error: %w", infoErr, err)
+		}
+		return fmt.Sprintf("url=%s eval-error=%v", url, err), nil
+	}
+
+	raw := strings.TrimSpace(result.Value.Str())
+	if raw == "" {
+		return fmt.Sprintf("url=%s raw=<empty>", url), nil
+	}
+
+	type attachmentPageDebugState struct {
+		ReadyState         string   `json:"readyState"`
+		Title              string   `json:"title"`
+		IframeCount        int      `json:"iframeCount"`
+		FileInputCount     int      `json:"fileInputCount"`
+		AttachAreaCount    int      `json:"attachAreaCount"`
+		AttachContentCount int      `json:"attachContentCount"`
+		ProgressTexts      []string `json:"progressTexts"`
+		HintTexts          []string `json:"hintTexts"`
+		BodyTextSample     string   `json:"bodyTextSample"`
+	}
+
+	var state attachmentPageDebugState
+	if err := json.Unmarshal([]byte(raw), &state); err != nil {
+		return fmt.Sprintf("url=%s raw=%s", url, raw), nil
+	}
+
+	return fmt.Sprintf(
+		"url=%s ready=%s title=%q iframes=%d fileInputs=%d attachAreas=%d attachItems=%d progress=%q hints=%q body=%q",
+		url,
+		displayValue(state.ReadyState, "<empty>"),
+		state.Title,
+		state.IframeCount,
+		state.FileInputCount,
+		state.AttachAreaCount,
+		state.AttachContentCount,
+		strings.Join(state.ProgressTexts, " || "),
+		strings.Join(state.HintTexts, " || "),
+		state.BodyTextSample,
+	), nil
+}
+
+func detectAttachmentUploadError(page *rod.Page) (string, error) {
+	result, err := page.Eval(`() => {
+		const keywords = [
+			"上传失败",
+			"附件上传失败",
+			"上传出错",
+			"上传错误",
+			"文件过大",
+			"文件大小超过限制",
+			"超过限制",
+			"超出限制",
+			"超限",
+			"网络异常",
+			"上传异常",
+		];
+		const ignoreTexts = [
+			"为避免附件过大导致邮件发送失败",
+			"若被删除或过期，收件人将无法下载",
+			"开通会员，享受超大附件50天内有效特权",
+		];
+		const nodes = Array.from(document.querySelectorAll(
+			'div[id$="_attachContent"] > div, div#attachContent > div, div.bs0 div.G0, div[id$="_attachProgress"], .cH0, .nui-txt-err, .error, .errmsg'
+		));
+		for (const node of nodes) {
+			const text = (node.textContent || "").replace(/\s+/g, " ").trim();
+			if (!text || text.length > 200) {
+				continue;
+			}
+			if (ignoreTexts.some(ignore => text.includes(ignore))) {
+				continue;
+			}
+			if (keywords.some(keyword => text.includes(keyword))) {
+				return text;
+			}
+		}
+		return "";
+	}`)
+	if err != nil {
+		return "", err
+	}
+	return result.Value.Str(), nil
+}
+
 func normalizeAndValidateSendMailInput(input SendMailInput) (SendMailInput, error) {
 	input.To = strings.TrimSpace(strings.ReplaceAll(input.To, "；", ";"))
 	input.Subject = strings.TrimSpace(input.Subject)
@@ -1108,6 +1675,52 @@ func normalizeAndValidateSendMailInput(input SendMailInput) (SendMailInput, erro
 
 	input.To = strings.Join(normalizedRecipients, ";")
 	return input, nil
+}
+
+func normalizeAndValidateSendMailWithBigAttachmentInput(input SendMailWithBigAttachmentInput) (SendMailInput, []string, error) {
+	mailInput, err := normalizeAndValidateSendMailInput(SendMailInput{
+		To:      input.To,
+		Subject: input.Subject,
+		Content: input.Content,
+	})
+	if err != nil {
+		return SendMailInput{}, nil, err
+	}
+
+	if len(input.AttachmentPaths) == 0 {
+		return SendMailInput{}, nil, errors.New("附件不能为空")
+	}
+	if len(input.AttachmentPaths) > maxBigAttachmentCount {
+		return SendMailInput{}, nil, fmt.Errorf("附件数量不能超过 %d 个", maxBigAttachmentCount)
+	}
+
+	normalizedPaths := make([]string, 0, len(input.AttachmentPaths))
+	for _, rawPath := range input.AttachmentPaths {
+		path := strings.TrimSpace(rawPath)
+		if path == "" {
+			return SendMailInput{}, nil, errors.New("附件路径不能为空")
+		}
+
+		absPath, err := filepath.Abs(path)
+		if err != nil {
+			return SendMailInput{}, nil, fmt.Errorf("解析附件路径失败: %s: %w", path, err)
+		}
+
+		info, err := os.Stat(absPath)
+		if err != nil {
+			return SendMailInput{}, nil, fmt.Errorf("附件不存在或不可访问: %s: %w", absPath, err)
+		}
+		if info.IsDir() {
+			return SendMailInput{}, nil, fmt.Errorf("附件路径不能是目录: %s", absPath)
+		}
+		if info.Size() > maxBigAttachmentSize {
+			return SendMailInput{}, nil, fmt.Errorf("附件超过 500MB 限制: %s", absPath)
+		}
+
+		normalizedPaths = append(normalizedPaths, absPath)
+	}
+
+	return mailInput, normalizedPaths, nil
 }
 
 func normalizeLoginUsername(username string) string {
