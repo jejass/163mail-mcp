@@ -1,0 +1,16 @@
+services:
+  mail163-mcp:
+    build:
+      context: .
+    container_name: 163mail-mcp
+    ports:
+      - "16161:16161"
+    environment:
+      MAIL163_USERNAME: ${MAIL163_USERNAME:-}
+      MAIL163_PASSWORD: ${MAIL163_PASSWORD:-}
+      MAIL163_DEBUG_REPORT_ENABLED: ${MAIL163_DEBUG_REPORT_ENABLED:-false}
+      MAIL163_DEBUG_REPORT_RECIPIENT: ${MAIL163_DEBUG_REPORT_RECIPIENT:-}
+    volumes:
+      - ./data:/data
+      - ./attachments:/attachments
+    restart: unless-stopped

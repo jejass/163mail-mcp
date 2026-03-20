@@ -8,13 +8,14 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
 )
 
 func main() {
 	var (
-		addr       = flag.String("addr", ":18061", "HTTP listen address")
+		addr       = flag.String("addr", ":16161", "HTTP listen address")
 		headless   = flag.Bool("headless", false, "Run browser in headless mode")
 		browserBin = flag.String("browser-bin", "", "Custom browser executable path")
 		userData   = flag.String("user-data-dir", defaultUserDataDir(), "Browser profile directory")
@@ -24,10 +25,12 @@ func main() {
 	logger := log.New(os.Stdout, "[163mail-mcp] ", log.LstdFlags|log.Lshortfile)
 
 	service, err := NewMailService(MailServiceConfig{
-		Headless:    *headless,
-		BrowserBin:  defaultBrowserBinary(*browserBin),
-		UserDataDir: *userData,
-		Logger:      logger,
+		Headless:             *headless,
+		BrowserBin:           defaultBrowserBinary(*browserBin),
+		UserDataDir:          *userData,
+		Logger:               logger,
+		DebugReportEnabled:   getEnvBool(envDebugReportEnabled, false),
+		DebugReportRecipient: os.Getenv(envDebugReportRecipient),
 	})
 	if err != nil {
 		logger.Fatalf("create mail service: %v", err)
@@ -81,4 +84,16 @@ func defaultBrowserBinary(browserBin string) string {
 		return macChrome
 	}
 	return ""
+}
+
+func getEnvBool(name string, fallback bool) bool {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return fallback
+	}
+	return v
 }

@@ -74,6 +74,9 @@
 
 - `attachment_paths` 建议传绝对路径
 - 大附件上传和网易侧扫描可能持续较长时间，服务端会在上传阶段持续轮询等待
+- 服务内部会为附件创建 ASCII 临时上传文件名，以避免中文文件名或特殊字符影响浏览器上传
+- 收件人看到的附件名会是服务内部生成的安全临时名，而不是原始中文文件名
+- 如果任一附件不存在、不可访问、或路径是目录，会在打开浏览器前直接报错，不再继续尝试发送
 
 ## 登录策略
 
@@ -138,6 +141,7 @@
 
 - macOS
 - Windows
+- Linux / Docker
 
 ## 安装
 
@@ -150,15 +154,206 @@ go mod tidy
 ### 2. 启动服务
 
 ```bash
-go run . -addr :18061
+go run . -addr :16161
 ```
 
-常用参数：
+### 启动参数说明
 
-- `-addr :18061`
-- `-headless=false`
-- `-browser-bin=/path/to/browser`
-- `-user-data-dir=/path/to/profile`
+| 参数 | 含义 | 是否必填 | 默认值 |
+| --- | --- | --- | --- |
+| `-addr` | HTTP 监听地址 | 否 | `:16161` |
+| `-headless` | 是否以无头模式运行浏览器 | 否 | `false` |
+| `-browser-bin` | 自定义浏览器可执行文件路径 | 否 | macOS 下优先尝试系统 Chrome，否则回退到 Rod 默认浏览器 |
+| `-user-data-dir` | 浏览器 profile 目录 | 否 | `~/.163mail-mcp/browser-profile` |
+
+### 环境变量说明
+
+| 环境变量 | 含义 | 是否必填 | 默认值 |
+| --- | --- | --- | --- |
+| `MAIL163_USERNAME` | 163 邮箱账号，用于自动登录和默认调试回执收件人 | 自动登录场景下必填 | 空 |
+| `MAIL163_PASSWORD` | 163 邮箱密码，用于自动登录 | 自动登录场景下必填 | 空 |
+| `MAIL163_DEBUG_REPORT_ENABLED` | 是否开启“发送成功后自动回寄调试回执” | 否 | `false` |
+| `MAIL163_DEBUG_REPORT_RECIPIENT` | 调试回执收件人邮箱 | 否 | 默认使用 `MAIL163_USERNAME` |
+
+说明：
+
+- 如果未设置 `MAIL163_USERNAME` 和 `MAIL163_PASSWORD`，服务仍可启动，但需要手动登录
+- 如果 `MAIL163_DEBUG_REPORT_ENABLED=false`，则不会发送调试回执
+- `MAIL163_DEBUG_REPORT_RECIPIENT` 仅在开启调试回执时生效
+
+## Docker 支持
+
+项目现在可以直接构建为 Docker image，并在容器里运行。
+
+### Docker 部署步骤
+
+1. 构建镜像
+2. 准备宿主机挂载目录
+3. 启动容器
+4. 使用 `/healthz` 检查服务状态
+
+### 1. 构建镜像
+
+```bash
+docker build -t 163mail-mcp:latest .
+```
+
+如果你想显式指定 Go 大版本，也可以：
+
+```bash
+docker build --build-arg GO_VERSION=1.26 -t 163mail-mcp:latest .
+```
+
+### 2. 启动容器
+
+```bash
+mkdir -p $(pwd)/data $(pwd)/attachments
+
+docker run -d \
+  --name 163mail-mcp \
+  -p 16161:16161 \
+  -e MAIL163_USERNAME='your_account@163.com' \
+  -e MAIL163_PASSWORD='your_password' \
+  -e MAIL163_DEBUG_REPORT_ENABLED='true' \
+  -v $(pwd)/data:/data \
+  -v $(pwd)/attachments:/attachments \
+  163mail-mcp:latest
+```
+
+### Docker 参数说明
+
+| 配置项 | 含义 | 是否必填 | 默认值 |
+| --- | --- | --- | --- |
+| `-p 16161:16161` | 将宿主机 `16161` 端口映射到容器内服务端口 | 建议填写 | 无 |
+| `MAIL163_USERNAME` | 163 邮箱账号，用于自动登录 | 自动登录场景下必填 | 空 |
+| `MAIL163_PASSWORD` | 163 邮箱密码，用于自动登录 | 自动登录场景下必填 | 空 |
+| `MAIL163_DEBUG_REPORT_ENABLED` | 是否开启发信后自动发送调试回执 | 否 | `false` |
+| `MAIL163_DEBUG_REPORT_RECIPIENT` | 调试回执收件人 | 否 | 默认使用 `MAIL163_USERNAME` |
+| `-v $(pwd)/data:/data` | 持久化浏览器 profile 和其他容器内数据 | 强烈建议 | 无 |
+| `-v $(pwd)/attachments:/attachments` | 挂载附件目录，供 `send_mail_with_big_attachment` 使用 | 带附件发信场景下建议填写 | 无 |
+
+说明：
+
+- 容器默认会以 `-headless=true` 启动 Chromium
+- 容器内浏览器路径固定为 `/usr/bin/chromium`
+- 浏览器 profile 持久化目录为 `/data/browser-profile`
+- 如果要发送本地大附件，建议把宿主机目录挂载到容器内 `/attachments`
+- 调用 `send_mail_with_big_attachment` 时，`attachment_paths` 应传容器内路径，例如 `/attachments/demo.pdf`
+- 如果设置 `MAIL163_DEBUG_REPORT_ENABLED=true`，每次发送成功后会自动向回执邮箱再发送一封调试回执
+- 默认回执邮箱取 `MAIL163_USERNAME`；也可以单独设置 `MAIL163_DEBUG_REPORT_RECIPIENT`
+- 这个调试回执开关是服务端环境配置，不是 MCP tool 参数，因此调用方不能在单次请求里随意打开它
+- 调试回执邮件内部不会再次触发调试回执，因此不会形成死循环
+
+### 3. 检查服务状态
+
+```bash
+curl http://127.0.0.1:16161/healthz
+```
+
+### 4. 查看日志
+
+```bash
+docker logs -f 163mail-mcp
+```
+
+### 5. 手动登录如何处理
+
+Docker 默认使用无头浏览器，因此更推荐配置：
+
+- `MAIL163_USERNAME`
+- `MAIL163_PASSWORD`
+
+也就是优先走自动登录。
+
+如果你确实想在容器里做“手动登录”，通常还需要额外接入可视化桌面、VNC 或远程调试方案，这不是当前 Docker 默认用法。
+
+### 6. 使用 docker compose
+
+项目根目录已经提供了 [docker-compose.yml](./docker-compose.yml)。
+
+先设置环境变量：
+
+```bash
+export MAIL163_USERNAME='your_account@163.com'
+export MAIL163_PASSWORD='your_password'
+export MAIL163_DEBUG_REPORT_ENABLED='true'
+# 可选：不填时默认回寄到 MAIL163_USERNAME
+# export MAIL163_DEBUG_REPORT_RECIPIENT='your_account@163.com'
+```
+
+然后启动：
+
+```bash
+docker compose up -d --build
+```
+
+如果你想看配置内容，当前 compose 文件等价于：
+
+```yaml
+services:
+  mail163-mcp:
+    build: .
+    container_name: 163mail-mcp
+    ports:
+      - "16161:16161"
+    environment:
+      MAIL163_USERNAME: your_account@163.com
+      MAIL163_PASSWORD: your_password
+      MAIL163_DEBUG_REPORT_ENABLED: "true"
+      MAIL163_DEBUG_REPORT_RECIPIENT: your_account@163.com
+    volumes:
+      - ./data:/data
+      - ./attachments:/attachments
+    restart: unless-stopped
+```
+
+### 7. 浏览器 Profile 被锁住时如何修复
+
+如果容器启动时报类似错误：
+
+```text
+The profile appears to be in use by another Chromium process
+```
+
+通常说明上一次 Chromium 没有正常退出，`/data/browser-profile` 下残留了锁文件。
+
+推荐修复方式：
+
+1. 先停止并删除旧容器
+
+```bash
+docker rm -f 163mail-mcp
+```
+
+2. 删除 profile 锁文件
+
+```bash
+cd /path/to/163mail-mcp
+
+find data/browser-profile -maxdepth 1 \
+  \( -name 'Singleton*' -o -name 'SingletonLock' -o -name 'SingletonSocket' -o -name 'SingletonCookie' \) \
+  -print -delete
+```
+
+3. 重新启动容器
+
+```bash
+docker run -d \
+  --name 163mail-mcp \
+  -p 16161:16161 \
+  -e MAIL163_USERNAME='your_account@163.com' \
+  -e MAIL163_PASSWORD='your_password' \
+  -e MAIL163_DEBUG_REPORT_ENABLED='true' \
+  -v $(pwd)/data:/data \
+  -v $(pwd)/attachments:/attachments \
+  163mail-mcp:latest
+```
+
+说明：
+
+- 不建议直接删除整个 `data/browser-profile`
+- 删除整个 profile 会丢失登录态，通常需要重新登录 163 邮箱
+- 只有在锁文件清理后仍然无法恢复，或者 profile 已损坏时，才建议删除整个 `browser-profile`
 
 ## 推荐启动方式
 
@@ -171,7 +366,7 @@ GOMODCACHE=$(pwd)/.gomodcache \
 GOCACHE=$(pwd)/.gocache \
 GOPROXY=https://goproxy.cn,direct \
 GOSUMDB=off \
-/usr/local/go/bin/go run . -addr :18061
+/usr/local/go/bin/go run . -addr :16161
 ```
 
 ## 自动登录示例
@@ -192,7 +387,7 @@ GOMODCACHE=$(pwd)/.gomodcache \
 GOCACHE=$(pwd)/.gocache \
 GOPROXY=https://goproxy.cn,direct \
 GOSUMDB=off \
-/usr/local/go/bin/go run . -addr :18061
+/usr/local/go/bin/go run . -addr :16161
 ```
 
 ## 手动登录示例
@@ -206,7 +401,7 @@ GOMODCACHE=$(pwd)/.gomodcache \
 GOCACHE=$(pwd)/.gocache \
 GOPROXY=https://goproxy.cn,direct \
 GOSUMDB=off \
-/usr/local/go/bin/go run . -addr :18061
+/usr/local/go/bin/go run . -addr :16161
 ```
 
 然后调用 `login`，在浏览器中手动完成登录。
@@ -221,7 +416,7 @@ GOSUMDB=off \
 ### 健康检查
 
 ```bash
-curl http://127.0.0.1:18061/healthz
+curl http://127.0.0.1:16161/healthz
 ```
 
 ## MCP 调用示例

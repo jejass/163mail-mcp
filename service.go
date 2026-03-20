@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/mail"
 	"os"
@@ -22,16 +23,21 @@ const mail163URL = "https://mail.163.com"
 const (
 	envMailUsername          = "MAIL163_USERNAME"
 	envMailPassword          = "MAIL163_PASSWORD"
+	envDebugReportEnabled    = "MAIL163_DEBUG_REPORT_ENABLED"
+	envDebugReportRecipient  = "MAIL163_DEBUG_REPORT_RECIPIENT"
 	maxBigAttachmentCount    = 5
 	maxBigAttachmentSize     = 500 * 1024 * 1024
 	bigAttachmentWaitTimeout = 45 * time.Minute
+	debugReportSubjectPrefix = "[163mail-mcp][debug-report]"
 )
 
 type MailServiceConfig struct {
-	Headless    bool
-	BrowserBin  string
-	UserDataDir string
-	Logger      *log.Logger
+	Headless             bool
+	BrowserBin           string
+	UserDataDir          string
+	Logger               *log.Logger
+	DebugReportEnabled   bool
+	DebugReportRecipient string
 }
 
 type MailService struct {
@@ -40,6 +46,9 @@ type MailService struct {
 	browser *rod.Browser
 	page    *rod.Page
 	started bool
+
+	debugCaptureEnabled bool
+	debugCaptureLines   []string
 }
 
 type LoginStatus struct {
@@ -120,95 +129,25 @@ func (s *MailService) SendMail(ctx context.Context, input SendMailInput) (string
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.logStep("send_mail", "preparing current browser session")
-	page, err := s.openFreshPageLocked()
-	if err != nil {
-		return "", err
-	}
-
-	s.logStep("send_mail", "opening 163 mail page")
-	if err := ensureMailPage(page); err != nil {
-		return "", err
-	}
-
-	s.logStep("send_mail", "checking login status")
-	status, err := s.checkLoginStatusLocked(ctx, page)
-	if err != nil {
-		return "", err
-	}
-	if !status.LoggedIn {
-		s.logStep("send_mail", "current session is not logged in, trying auto login")
-		autoLoggedIn, _, autoErr := s.tryAutoLoginLocked(ctx, page)
-		if autoErr != nil {
-			return "", autoErr
+	s.startDebugCaptureLocked()
+	logs := ""
+	defer func() {
+		if logs == "" {
+			_ = s.stopDebugCaptureLocked()
 		}
-		if !autoLoggedIn {
-			return "", errors.New("未登录，请先调用 login。若已配置环境变量，会优先自动登录；否则请在浏览器中手动登录。")
-		}
+	}()
 
-		s.logStep("send_mail", "re-checking login status after auto login")
-		status, err = s.checkLoginStatusLocked(ctx, page)
-		if err != nil {
-			return "", err
-		}
-		if !status.LoggedIn {
-			return "", errors.New("自动登录后仍未登录成功，请先调用 login 或在浏览器中手动登录。")
-		}
-	}
-
-	s.logStep("send_mail", "waiting for compose button")
-	composeSpan, err := s.waitElement(ctx, page, "li.js-component-component.ra0.mD0 span.oz0", 20*time.Second)
+	result, err := s.sendMailLocked(ctx, normalizedInput, "send_mail")
+	logs = s.stopDebugCaptureLocked()
 	if err != nil {
-		return "", fmt.Errorf("wait compose button: %w", err)
-	}
-	s.logStep("send_mail", "clicking compose button")
-	if err := composeSpan.Click(proto.InputMouseButtonLeft, 1); err != nil {
-		return "", fmt.Errorf("click compose button: %w", err)
-	}
-
-	s.logStep("send_mail", "waiting for recipient input")
-	recipientInput, err := s.waitElement(ctx, page, `input.nui-editableAddr-ipt[aria-label*="收件人地址输入框"]`, 20*time.Second)
-	if err != nil {
-		return "", fmt.Errorf("wait recipient input: %w", err)
-	}
-	if err := recipientInput.SelectAllText(); err != nil {
-		s.cfg.Logger.Printf("select recipient text: %v", err)
-	}
-	if err := recipientInput.Input(normalizedInput.To); err != nil {
-		return "", fmt.Errorf("fill recipients: %w", err)
-	}
-	s.logStep("send_mail", "recipient filled")
-
-	s.logStep("send_mail", "waiting for subject input")
-	subjectInput, err := s.waitElement(ctx, page, `input[id$="_subjectInput"], input.nui-ipt-input[maxlength="256"]`, 15*time.Second)
-	if err != nil {
-		return "", fmt.Errorf("wait subject input: %w", err)
-	}
-	if err := subjectInput.SelectAllText(); err != nil {
-		s.cfg.Logger.Printf("select subject text: %v", err)
-	}
-	if err := subjectInput.Input(normalizedInput.Subject); err != nil {
-		return "", fmt.Errorf("fill subject: %w", err)
-	}
-	s.logStep("send_mail", "subject filled")
-
-	s.logStep("send_mail", "filling mail content")
-	if err := s.fillEditorContentLocked(ctx, page, normalizedInput.Content); err != nil {
-		return "", err
-	}
-	s.logStep("send_mail", "mail content filled")
-
-	s.logStep("send_mail", "clicking send button")
-	if err := s.clickSendButtonLocked(ctx, page, "send_mail"); err != nil {
 		return "", err
 	}
 
-	s.logStep("send_mail", "waiting for success confirmation")
-	if _, err := s.waitElement(ctx, page, "svg#sucAnimIcon.suc-anim-icon.had-finish-anim", 20*time.Second); err != nil {
-		return "", fmt.Errorf("wait success confirmation: %w", err)
+	debugStatus := s.maybeSendDebugReportLocked(ctx, "send_mail", normalizedInput, nil, result, logs)
+	if debugStatus == "" {
+		return result, nil
 	}
-
-	return fmt.Sprintf("邮件发送成功，收件人: %s，主题: %s", normalizedInput.To, normalizedInput.Subject), nil
+	return result + "；" + debugStatus, nil
 }
 
 func (s *MailService) SendMailWithBigAttachment(ctx context.Context, input SendMailWithBigAttachmentInput) (string, error) {
@@ -217,70 +156,158 @@ func (s *MailService) SendMailWithBigAttachment(ctx context.Context, input SendM
 		return "", err
 	}
 
+	safePaths, fileNames, cleanup, err := prepareAttachmentUploadFiles(normalizedAttachments)
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.logStep("send_mail_with_big_attachment", "preparing current browser session")
-	page, err := s.openFreshPageLocked()
+	s.startDebugCaptureLocked()
+	logs := ""
+	defer func() {
+		if logs == "" {
+			_ = s.stopDebugCaptureLocked()
+		}
+	}()
+
+	result, err := s.sendMailWithBigAttachmentLocked(ctx, normalizedMailInput, normalizedAttachments, safePaths, fileNames, "send_mail_with_big_attachment")
+	logs = s.stopDebugCaptureLocked()
 	if err != nil {
 		return "", err
 	}
 
-	s.logStep("send_mail_with_big_attachment", "opening 163 mail page")
-	if err := ensureMailPage(page); err != nil {
-		return "", err
+	debugStatus := s.maybeSendDebugReportLocked(ctx, "send_mail_with_big_attachment", normalizedMailInput, normalizedAttachments, result, logs)
+	if debugStatus == "" {
+		return result, nil
 	}
+	return result + "；" + debugStatus, nil
+}
 
-	s.logStep("send_mail_with_big_attachment", "checking login status")
-	status, err := s.checkLoginStatusLocked(ctx, page)
+func (s *MailService) sendMailLocked(ctx context.Context, input SendMailInput, flow string) (string, error) {
+	page, err := s.prepareSendPageLocked(ctx, flow)
 	if err != nil {
 		return "", err
 	}
-	if !status.LoggedIn {
-		s.logStep("send_mail_with_big_attachment", "current session is not logged in, trying auto login")
-		autoLoggedIn, _, autoErr := s.tryAutoLoginLocked(ctx, page)
-		if autoErr != nil {
-			return "", autoErr
-		}
-		if !autoLoggedIn {
-			return "", errors.New("未登录，请先调用 login。若已配置环境变量，会优先自动登录；否则请在浏览器中手动登录。")
-		}
 
-		s.logStep("send_mail_with_big_attachment", "re-checking login status after auto login")
-		status, err = s.checkLoginStatusLocked(ctx, page)
-		if err != nil {
-			return "", err
-		}
-		if !status.LoggedIn {
-			return "", errors.New("自动登录后仍未登录成功，请先调用 login 或在浏览器中手动登录。")
-		}
-	}
-
-	if err := s.composeMailLocked(ctx, page, normalizedMailInput, "send_mail_with_big_attachment"); err != nil {
+	if err := s.composeMailLocked(ctx, page, input, flow); err != nil {
 		return "", err
 	}
 
-	s.logStep("send_mail_with_big_attachment", "uploading attachment files")
-	if err := s.uploadBigAttachmentsLocked(ctx, page, normalizedAttachments); err != nil {
+	s.logStep(flow, "clicking send button")
+	if err := s.clickSendButtonLocked(ctx, page, flow); err != nil {
 		return "", err
 	}
 
-	s.logStep("send_mail_with_big_attachment", "clicking send button")
-	if err := s.clickSendButtonLocked(ctx, page, "send_mail_with_big_attachment"); err != nil {
+	s.logStep(flow, "waiting for success confirmation")
+	if _, err := s.waitElement(ctx, page, "svg#sucAnimIcon.suc-anim-icon.had-finish-anim", 20*time.Second); err != nil {
+		return "", fmt.Errorf("wait success confirmation: %w", err)
+	}
+
+	return fmt.Sprintf("邮件发送成功，收件人: %s，主题: %s", input.To, input.Subject), nil
+}
+
+func (s *MailService) sendMailWithBigAttachmentLocked(ctx context.Context, input SendMailInput, attachmentPaths []string, uploadPaths []string, uploadFileNames []string, flow string) (string, error) {
+	page, err := s.prepareSendPageLocked(ctx, flow)
+	if err != nil {
 		return "", err
 	}
 
-	s.logStep("send_mail_with_big_attachment", "waiting for success confirmation")
+	if err := s.composeMailLocked(ctx, page, input, flow); err != nil {
+		return "", err
+	}
+
+	s.logStep(flow, "uploading attachment files")
+	if err := s.uploadBigAttachmentsLocked(ctx, page, uploadPaths, uploadFileNames); err != nil {
+		return "", err
+	}
+
+	s.logStep(flow, "clicking send button")
+	if err := s.clickSendButtonLocked(ctx, page, flow); err != nil {
+		return "", err
+	}
+
+	s.logStep(flow, "waiting for success confirmation")
 	if _, err := s.waitElement(ctx, page, "svg#sucAnimIcon.suc-anim-icon.had-finish-anim", 20*time.Second); err != nil {
 		return "", fmt.Errorf("wait success confirmation: %w", err)
 	}
 
 	return fmt.Sprintf(
 		"邮件发送成功，收件人: %s，主题: %s，附件数: %d",
-		normalizedMailInput.To,
-		normalizedMailInput.Subject,
-		len(normalizedAttachments),
+		input.To,
+		input.Subject,
+		len(attachmentPaths),
 	), nil
+}
+
+func (s *MailService) prepareSendPageLocked(ctx context.Context, flow string) (*rod.Page, error) {
+	s.logStep(flow, "preparing current browser session")
+	page, err := s.openFreshPageLocked()
+	if err != nil {
+		return nil, err
+	}
+
+	s.logStep(flow, "opening 163 mail page")
+	if err := ensureMailPage(page); err != nil {
+		return nil, err
+	}
+
+	s.logStep(flow, "checking login status")
+	status, err := s.checkLoginStatusLocked(ctx, page)
+	if err != nil {
+		return nil, err
+	}
+	if status.LoggedIn {
+		return page, nil
+	}
+
+	s.logStep(flow, "current session is not logged in, trying auto login")
+	autoLoggedIn, _, autoErr := s.tryAutoLoginLocked(ctx, page)
+	if autoErr != nil {
+		return nil, autoErr
+	}
+	if !autoLoggedIn {
+		return nil, errors.New("未登录，请先调用 login。若已配置环境变量，会优先自动登录；否则请在浏览器中手动登录。")
+	}
+
+	s.logStep(flow, "re-checking login status after auto login")
+	status, err = s.checkLoginStatusLocked(ctx, page)
+	if err != nil {
+		return nil, err
+	}
+	if !status.LoggedIn {
+		return nil, errors.New("自动登录后仍未登录成功，请先调用 login 或在浏览器中手动登录。")
+	}
+	return page, nil
+}
+
+func (s *MailService) maybeSendDebugReportLocked(ctx context.Context, flow string, input SendMailInput, attachmentPaths []string, result string, logs string) string {
+	if !s.cfg.DebugReportEnabled {
+		return ""
+	}
+
+	recipient := s.resolveDebugReportRecipientLocked()
+	if recipient == "" {
+		s.logStep(flow, "debug report skipped: no debug report recipient configured")
+		return "调试回执未发送：未配置可用的回执邮箱"
+	}
+
+	reportInput := SendMailInput{
+		To:      recipient,
+		Subject: buildDebugReportSubject(flow, input.Subject),
+		Content: s.buildDebugReportBody(flow, input, attachmentPaths, result, logs),
+	}
+
+	s.logStep(flow, "sending debug report mail")
+	if _, err := s.sendMailLocked(ctx, reportInput, "send_debug_report"); err != nil {
+		s.logStep(flow, fmt.Sprintf("debug report send failed: %v", err))
+		return fmt.Sprintf("调试回执发送失败: %v", err)
+	}
+
+	s.logStep(flow, "debug report mail sent")
+	return fmt.Sprintf("调试回执已发送到: %s", recipient)
 }
 
 func (s *MailService) Close() error {
@@ -306,7 +333,7 @@ func (s *MailService) composeMailLocked(ctx context.Context, page *rod.Page, inp
 		return fmt.Errorf("wait recipient input: %w", err)
 	}
 	if err := recipientInput.SelectAllText(); err != nil {
-		s.cfg.Logger.Printf("select recipient text: %v", err)
+		s.logStep(flow, fmt.Sprintf("select recipient text warning: %v", err))
 	}
 	if err := recipientInput.Input(input.To); err != nil {
 		return fmt.Errorf("fill recipients: %w", err)
@@ -319,7 +346,7 @@ func (s *MailService) composeMailLocked(ctx context.Context, page *rod.Page, inp
 		return fmt.Errorf("wait subject input: %w", err)
 	}
 	if err := subjectInput.SelectAllText(); err != nil {
-		s.cfg.Logger.Printf("select subject text: %v", err)
+		s.logStep(flow, fmt.Sprintf("select subject text warning: %v", err))
 	}
 	if err := subjectInput.Input(input.Subject); err != nil {
 		return fmt.Errorf("fill subject: %w", err)
@@ -334,28 +361,25 @@ func (s *MailService) composeMailLocked(ctx context.Context, page *rod.Page, inp
 	return nil
 }
 
-func (s *MailService) uploadBigAttachmentsLocked(ctx context.Context, page *rod.Page, attachmentPaths []string) error {
+func (s *MailService) uploadBigAttachmentsLocked(ctx context.Context, page *rod.Page, uploadPaths []string, fileNames []string) error {
 	fileInput, err := s.waitElement(ctx, page, `input.O0[type="file"][multiple]`, 20*time.Second)
 	if err != nil {
 		return fmt.Errorf("wait attachment input: %w", err)
 	}
 
-	if err := fileInput.SetFiles(attachmentPaths); err != nil {
+	s.logStep("send_mail_with_big_attachment", fmt.Sprintf("prepared %d attachment upload file(s): %s", len(fileNames), strings.Join(fileNames, ", ")))
+
+	if err := fileInput.SetFiles(uploadPaths); err != nil {
 		return fmt.Errorf("set attachment files: %w", err)
 	}
 
-	if err := s.waitForAttachmentUploadSuccessLocked(ctx, page, attachmentPaths); err != nil {
+	if err := s.waitForAttachmentUploadSuccessLocked(ctx, page, fileNames); err != nil {
 		return err
 	}
 	return nil
 }
 
-func (s *MailService) waitForAttachmentUploadSuccessLocked(ctx context.Context, page *rod.Page, attachmentPaths []string) error {
-	fileNames := make([]string, 0, len(attachmentPaths))
-	for _, path := range attachmentPaths {
-		fileNames = append(fileNames, filepath.Base(path))
-	}
-
+func (s *MailService) waitForAttachmentUploadSuccessLocked(ctx context.Context, page *rod.Page, fileNames []string) error {
 	uploadCtx := ctx
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
@@ -440,8 +464,8 @@ func (s *MailService) waitForAttachmentUploadSuccessLocked(ctx context.Context, 
 			return errors.New(msg)
 		}
 
-		s.logStep("send_mail_with_big_attachment", fmt.Sprintf("attachment upload poll #%d sleeping for 1500ms", poll))
-		time.Sleep(1500 * time.Millisecond)
+		s.logStep("send_mail_with_big_attachment", fmt.Sprintf("attachment upload poll #%d sleeping for 3000ms", poll))
+		time.Sleep(3 * time.Second)
 	}
 }
 
@@ -457,7 +481,7 @@ func (s *MailService) clickSendButtonLocked(ctx context.Context, page *rod.Page,
 
 	if err := sendButton.Click(proto.InputMouseButtonLeft, 1); err == nil {
 		s.logStep(flow, "send button clicked via rod click")
-		return nil
+		return s.handleAttachmentReminderConfirmLocked(ctx, page, flow)
 	}
 
 	s.logStep(flow, "rod click on send button failed, trying js click")
@@ -466,7 +490,7 @@ func (s *MailService) clickSendButtonLocked(ctx context.Context, page *rod.Page,
 	}
 
 	s.logStep(flow, "send button clicked via js click")
-	return nil
+	return s.handleAttachmentReminderConfirmLocked(ctx, page, flow)
 }
 
 func (s *MailService) findSendButton(ctx context.Context, page *rod.Page, timeout time.Duration) (*rod.Element, error) {
@@ -517,6 +541,105 @@ func (s *MailService) findSendButton(ctx context.Context, page *rod.Page, timeou
 	}
 
 	return nil, errors.New(`element with text "发送" not found`)
+}
+
+func (s *MailService) handleAttachmentReminderConfirmLocked(ctx context.Context, page *rod.Page, flow string) error {
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
+		dialogs, err := page.Elements(`div.js-component-msgbox.nui-msgbox.nui-msgbox-confirm`)
+		if err != nil {
+			time.Sleep(200 * time.Millisecond)
+			continue
+		}
+
+		for _, dialog := range dialogs {
+			visible, visErr := dialog.Visible()
+			if visErr == nil && !visible {
+				continue
+			}
+
+			text, textErr := dialog.Text()
+			if textErr != nil {
+				continue
+			}
+			if !strings.Contains(text, "邮件中显示您可能希望发送附件") || !strings.Contains(text, "继续发送") {
+				continue
+			}
+
+			s.logStep(flow, "attachment reminder dialog detected, confirming continue send")
+			button, findErr := s.findButtonByTextWithin(dialog, "继续发送")
+			if findErr != nil {
+				return fmt.Errorf("find attachment reminder confirm button: %w", findErr)
+			}
+			if button == nil {
+				return errors.New(`attachment reminder dialog found but button "继续发送" not found`)
+			}
+
+			if err := button.ScrollIntoView(); err != nil {
+				s.logStep(flow, fmt.Sprintf("scroll attachment reminder confirm button warning: %v", err))
+			}
+
+			if err := button.Click(proto.InputMouseButtonLeft, 1); err != nil {
+				s.logStep(flow, fmt.Sprintf("rod click on attachment reminder confirm button failed, trying js click: %v", err))
+				if jsErr := clickElementByJS(button); jsErr != nil {
+					return fmt.Errorf("click attachment reminder confirm button: %w", jsErr)
+				}
+			}
+
+			s.logStep(flow, "attachment reminder dialog confirmed")
+			return nil
+		}
+
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	s.logStep(flow, "attachment reminder dialog not shown")
+	return nil
+}
+
+func (s *MailService) findButtonByTextWithin(root *rod.Element, targetText string) (*rod.Element, error) {
+	selectors := []string{
+		`div[role="button"]`,
+		`div.js-component-button`,
+		`span.nui-btn-text`,
+		`button`,
+		`a`,
+	}
+
+	for _, selector := range selectors {
+		elements, err := root.Elements(selector)
+		if err != nil {
+			continue
+		}
+
+		for _, el := range elements {
+			text, textErr := el.Text()
+			if textErr != nil {
+				continue
+			}
+			if strings.TrimSpace(text) != targetText {
+				continue
+			}
+
+			clickable, findErr := nearestClickableSendButton(el)
+			if findErr != nil || clickable == nil {
+				continue
+			}
+
+			visible, visErr := clickable.Visible()
+			if visErr == nil && visible {
+				return clickable, nil
+			}
+		}
+	}
+
+	return nil, nil
 }
 
 func nearestClickableSendButton(el *rod.Element) (*rod.Element, error) {
@@ -1731,7 +1854,135 @@ func normalizeLoginUsername(username string) string {
 	return username
 }
 
+func prepareAttachmentUploadFiles(attachmentPaths []string) ([]string, []string, func(), error) {
+	tempDir, err := os.MkdirTemp("", "163mail-upload-*")
+	if err != nil {
+		return nil, nil, func() {}, fmt.Errorf("create temp attachment staging dir: %w", err)
+	}
+
+	cleanup := func() {
+		_ = os.RemoveAll(tempDir)
+	}
+
+	safePaths := make([]string, 0, len(attachmentPaths))
+	fileNames := make([]string, 0, len(attachmentPaths))
+
+	for idx, originalPath := range attachmentPaths {
+		info, err := os.Stat(originalPath)
+		if err != nil {
+			cleanup()
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil, func() {}, fmt.Errorf("附件不存在，已取消发送: %s", originalPath)
+			}
+			return nil, nil, func() {}, fmt.Errorf("附件不可访问，已取消发送: %s: %w", originalPath, err)
+		}
+		if info.IsDir() {
+			cleanup()
+			return nil, nil, func() {}, fmt.Errorf("附件路径不能是目录，已取消发送: %s", originalPath)
+		}
+
+		ext := filepath.Ext(originalPath)
+		safeName := fmt.Sprintf("attachment_%02d%s", idx+1, ext)
+		stagedPath := filepath.Join(tempDir, safeName)
+		if err := createAttachmentAlias(originalPath, stagedPath); err != nil {
+			cleanup()
+			return nil, nil, func() {}, fmt.Errorf("prepare attachment staging file: %s: %w", originalPath, err)
+		}
+
+		safePaths = append(safePaths, stagedPath)
+		fileNames = append(fileNames, safeName)
+	}
+
+	return safePaths, fileNames, cleanup, nil
+}
+
+func createAttachmentAlias(srcPath string, dstPath string) error {
+	if err := os.Symlink(srcPath, dstPath); err == nil {
+		return nil
+	}
+
+	srcFile, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer srcFile.Close()
+
+	dstFile, err := os.Create(dstPath)
+	if err != nil {
+		return err
+	}
+
+	if _, err := io.Copy(dstFile, srcFile); err != nil {
+		_ = dstFile.Close()
+		return err
+	}
+	return dstFile.Close()
+}
+
+func buildDebugReportSubject(flow string, originalSubject string) string {
+	return fmt.Sprintf("%s [%s] %s", debugReportSubjectPrefix, flow, originalSubject)
+}
+
+func (s *MailService) buildDebugReportBody(flow string, input SendMailInput, attachmentPaths []string, result string, logs string) string {
+	lines := []string{
+		"163mail-mcp 调试回执",
+		"",
+		"说明：此邮件由服务端自动发送，用于回传一次发信流程的调试日志。",
+		"",
+		fmt.Sprintf("流程: %s", flow),
+		fmt.Sprintf("原始收件人: %s", input.To),
+		fmt.Sprintf("原始主题: %s", input.Subject),
+		fmt.Sprintf("发送结果: %s", result),
+		fmt.Sprintf("调试开关: %s=%t", envDebugReportEnabled, s.cfg.DebugReportEnabled),
+		fmt.Sprintf("调试回执收件人: %s", s.resolveDebugReportRecipientLocked()),
+	}
+
+	if len(attachmentPaths) > 0 {
+		lines = append(lines, fmt.Sprintf("附件路径: %s", strings.Join(attachmentPaths, ", ")))
+	}
+
+	lines = append(lines, "", "日志:", logs)
+	return strings.Join(lines, "\n")
+}
+
+func (s *MailService) resolveDebugReportRecipientLocked() string {
+	recipient := strings.TrimSpace(s.cfg.DebugReportRecipient)
+	if recipient != "" {
+		return recipient
+	}
+
+	username := strings.TrimSpace(os.Getenv(envMailUsername))
+	if username == "" {
+		return ""
+	}
+	if strings.Contains(username, "@") {
+		return username
+	}
+	return username + "@163.com"
+}
+
+func (s *MailService) startDebugCaptureLocked() {
+	s.debugCaptureEnabled = true
+	s.debugCaptureLines = nil
+}
+
+func (s *MailService) stopDebugCaptureLocked() string {
+	lines := s.debugCaptureLines
+	s.debugCaptureEnabled = false
+	s.debugCaptureLines = nil
+	if len(lines) == 0 {
+		return "无调试日志"
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (s *MailService) logStep(flow string, message string) {
+	if s.debugCaptureEnabled {
+		s.debugCaptureLines = append(
+			s.debugCaptureLines,
+			fmt.Sprintf("%s [%s] %s", time.Now().Format(time.RFC3339), flow, message),
+		)
+	}
 	s.cfg.Logger.Printf("[%s] %s", flow, message)
 }
 
