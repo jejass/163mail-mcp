@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/mail"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
+	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/go-rod/rod/lib/proto"
 )
 
@@ -705,6 +707,14 @@ func (s *MailService) ensurePageLocked() (*rod.Page, error) {
 	if s.browser == nil || s.page == nil || !s.started {
 		return nil, errors.New("no active browser session")
 	}
+
+	if _, err := s.page.Info(); err != nil {
+		if s.recoverBrokenSessionLocked("session", err) {
+			return nil, errors.New("no active browser session")
+		}
+		return nil, fmt.Errorf("validate current page: %w", err)
+	}
+
 	return s.page, nil
 }
 
@@ -720,6 +730,13 @@ func (s *MailService) ensureBrowserStartedLocked() error {
 	l := launcher.New().
 		Headless(s.cfg.Headless).
 		UserDataDir(s.cfg.UserDataDir).
+		NoSandbox(true).
+		Set(flags.Flag("disable-dev-shm-usage")).
+		Set(flags.Flag("disable-gpu")).
+		Set(flags.Flag("disable-software-rasterizer")).
+		Set(flags.Flag("no-first-run")).
+		Set(flags.Flag("no-default-browser-check")).
+		Set(flags.Flag("disable-extensions")).
 		Leakless(false)
 
 	if s.cfg.BrowserBin != "" {
@@ -728,6 +745,7 @@ func (s *MailService) ensureBrowserStartedLocked() error {
 
 	s.logStep("session", "using browser binary "+displayValue(s.cfg.BrowserBin, "<rod default browser>"))
 	s.logStep("session", "using profile dir "+s.cfg.UserDataDir)
+	s.logStep("session", "launch args "+strings.Join(l.FormatArgs(), " "))
 
 	controlURL, err := l.Launch()
 	if err != nil {
@@ -757,7 +775,17 @@ func (s *MailService) openFreshPageLocked() (*rod.Page, error) {
 
 	page, err := s.browser.Page(proto.TargetCreateTarget{URL: "about:blank"})
 	if err != nil {
-		return nil, fmt.Errorf("create page: %w", err)
+		if !s.recoverBrokenSessionLocked("session", err) {
+			return nil, fmt.Errorf("create page: %w", err)
+		}
+		if err := s.ensureBrowserStartedLocked(); err != nil {
+			return nil, err
+		}
+
+		page, err = s.browser.Page(proto.TargetCreateTarget{URL: "about:blank"})
+		if err != nil {
+			return nil, fmt.Errorf("create page after browser restart: %w", err)
+		}
 	}
 	s.page = page
 	return page, nil
@@ -777,6 +805,49 @@ func (s *MailService) resetSessionLocked() error {
 		return fmt.Errorf("close browser: %w", closeErr)
 	}
 	return nil
+}
+
+func (s *MailService) recoverBrokenSessionLocked(flow string, err error) bool {
+	if !isBrowserConnectionBroken(err) {
+		return false
+	}
+
+	s.logStep(flow, fmt.Sprintf("browser connection is broken, resetting session: %v", err))
+	if resetErr := s.resetSessionLocked(); resetErr != nil {
+		s.logStep(flow, fmt.Sprintf("reset broken browser session warning: %v", resetErr))
+	}
+	return true
+}
+
+func isBrowserConnectionBroken(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	switch {
+	case msg == "eof":
+		return true
+	case strings.Contains(msg, "use of closed network connection"):
+		return true
+	case strings.Contains(msg, "connection reset by peer"):
+		return true
+	case strings.Contains(msg, "broken pipe"):
+		return true
+	case strings.Contains(msg, "websocket: close"):
+		return true
+	case strings.Contains(msg, "target closed"):
+		return true
+	case strings.Contains(msg, "session closed"):
+		return true
+	case strings.Contains(msg, ": eof"):
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *MailService) checkLoginStatusLocked(ctx context.Context, page *rod.Page) (*LoginStatus, error) {

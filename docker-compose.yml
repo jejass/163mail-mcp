@@ -10,7 +10,11 @@ services:
       MAIL163_PASSWORD: ${MAIL163_PASSWORD:-}
       MAIL163_DEBUG_REPORT_ENABLED: ${MAIL163_DEBUG_REPORT_ENABLED:-false}
       MAIL163_DEBUG_REPORT_RECIPIENT: ${MAIL163_DEBUG_REPORT_RECIPIENT:-}
+    shm_size: "1gb"
     volumes:
-      - ./data:/data
+      - mail163_browser_profile:/data/browser-profile
       - ./attachments:/attachments
     restart: unless-stopped
+
+volumes:
+  mail163_browser_profile:

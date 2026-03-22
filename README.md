@@ -198,6 +198,12 @@ go run . -addr :16161
 docker build -t 163mail-mcp:latest .
 ```
 
+如果你准备把镜像部署到 Windows 宿主机上的 Linux 容器环境，建议显式构建 `linux/amd64`：
+
+```bash
+docker build --platform linux/amd64 -t 163mail-mcp:latest .
+```
+
 如果你想显式指定 Go 大版本，也可以：
 
 ```bash
@@ -211,11 +217,12 @@ mkdir -p $(pwd)/data $(pwd)/attachments
 
 docker run -d \
   --name 163mail-mcp \
+  --shm-size=1g \
   -p 16161:16161 \
   -e MAIL163_USERNAME='your_account@163.com' \
   -e MAIL163_PASSWORD='your_password' \
   -e MAIL163_DEBUG_REPORT_ENABLED='true' \
-  -v $(pwd)/data:/data \
+  -v 163mail-browser-profile:/data/browser-profile \
   -v $(pwd)/attachments:/attachments \
   163mail-mcp:latest
 ```
@@ -229,7 +236,8 @@ docker run -d \
 | `MAIL163_PASSWORD` | 163 邮箱密码，用于自动登录 | 自动登录场景下必填 | 空 |
 | `MAIL163_DEBUG_REPORT_ENABLED` | 是否开启发信后自动发送调试回执 | 否 | `false` |
 | `MAIL163_DEBUG_REPORT_RECIPIENT` | 调试回执收件人 | 否 | 默认使用 `MAIL163_USERNAME` |
-| `-v $(pwd)/data:/data` | 持久化浏览器 profile 和其他容器内数据 | 强烈建议 | 无 |
+| `--shm-size=1g` | 为容器内 Chromium 提供更稳定的共享内存空间 | 强烈建议 | Docker 默认值 |
+| `-v 163mail-browser-profile:/data/browser-profile` | 用 Docker named volume 持久化浏览器 profile | 强烈建议 | 无 |
 | `-v $(pwd)/attachments:/attachments` | 挂载附件目录，供 `send_mail_with_big_attachment` 使用 | 带附件发信场景下建议填写 | 无 |
 
 说明：
@@ -237,6 +245,7 @@ docker run -d \
 - 容器默认会以 `-headless=true` 启动 Chromium
 - 容器内浏览器路径固定为 `/usr/bin/chromium`
 - 浏览器 profile 持久化目录为 `/data/browser-profile`
+- 推荐把浏览器 profile 单独放进 Docker named volume，而不是直接映射到 Windows 宿主机目录
 - 如果要发送本地大附件，建议把宿主机目录挂载到容器内 `/attachments`
 - 调用 `send_mail_with_big_attachment` 时，`attachment_paths` 应传容器内路径，例如 `/attachments/demo.pdf`
 - 如果设置 `MAIL163_DEBUG_REPORT_ENABLED=true`，每次发送成功后会自动向回执邮箱再发送一封调试回执
@@ -301,10 +310,14 @@ services:
       MAIL163_PASSWORD: your_password
       MAIL163_DEBUG_REPORT_ENABLED: "true"
       MAIL163_DEBUG_REPORT_RECIPIENT: your_account@163.com
+    shm_size: "1gb"
     volumes:
-      - ./data:/data
+      - mail163_browser_profile:/data/browser-profile
       - ./attachments:/attachments
     restart: unless-stopped
+
+volumes:
+  mail163_browser_profile:
 ```
 
 ### 7. 浏览器 Profile 被锁住时如何修复
@@ -325,7 +338,7 @@ The profile appears to be in use by another Chromium process
 docker rm -f 163mail-mcp
 ```
 
-2. 删除 profile 锁文件
+2. 如果使用的是宿主机目录挂载，删除 profile 锁文件
 
 ```bash
 cd /path/to/163mail-mcp
@@ -354,6 +367,98 @@ docker run -d \
 - 不建议直接删除整个 `data/browser-profile`
 - 删除整个 profile 会丢失登录态，通常需要重新登录 163 邮箱
 - 只有在锁文件清理后仍然无法恢复，或者 profile 已损坏时，才建议删除整个 `browser-profile`
+- 如果使用的是 Docker named volume，更简单的做法通常是删除旧 volume 后重新启动，再重新登录一次 163 邮箱
+
+### 8. Windows / Docker Desktop 常见问题
+
+如果你的宿主机是 Windows，容器里又需要运行 Chromium，这里有几个高概率问题值得优先排查。
+
+#### 8.1 `qemu: uncaught target signal 5` 或 Chromium 一启动就崩
+
+这通常说明当前运行的镜像架构和生产环境不匹配，例如把错误架构的镜像直接拷到了 Windows 机器上，导致 Chromium 在模拟层里运行。
+
+推荐做法：
+
+1. 在构建机上显式构建 `linux/amd64`：
+
+```bash
+docker build --platform linux/amd64 -t 163mail-mcp:latest .
+```
+
+2. 构建后检查镜像架构：
+
+```bash
+docker image inspect 163mail-mcp:latest --format '{{.Architecture}}/{{.Os}}'
+```
+
+预期输出：
+
+```text
+amd64/linux
+```
+
+3. 在 `docker compose` 中给服务补上：
+
+```yaml
+platform: linux/amd64
+```
+
+#### 8.2 `The profile appears to be in use by another Chromium process`
+
+这通常是上一次 Chromium 异常退出后，浏览器 profile 遗留了锁文件或损坏状态。
+
+推荐做法：
+
+- 优先把浏览器 profile 放在 Docker named volume 中，而不是 Windows 宿主机目录
+- 如果仍然报错，删除旧的 `mail163_browser_profile` volume 后重新启动容器
+- 删除旧 profile 后，通常需要重新登录一次 163 邮箱
+
+#### 8.3 `create page: EOF` / `use of closed network connection`
+
+这类错误通常说明 Rod 与 Chromium 的调试连接已经断开。当前服务已经增加了浏览器会话断连后的自动重建逻辑，但如果错误在每次启动后都稳定复现，通常仍要优先排查底层 Chromium 运行环境：
+
+- 镜像架构是否正确
+- 是否配置了 `shm_size: "1gb"` 或 `--shm-size=1g`
+- 浏览器 profile 是否放在 Docker named volume 中
+- 是否存在上一次异常退出遗留的锁文件或损坏 profile
+
+#### 8.4 `docker build` 时拉取 Chromium 包失败
+
+如果日志里卡在 `chromium_*.deb` 下载失败、`Connection failed`、`502 Bad Gateway` 之类错误，通常不是代码问题，而是构建时 APT 源网络不稳定。当前 Dockerfile 已经做了这些处理：
+
+- 默认切换到国内 Debian 镜像源
+- 为 `apt-get update` 增加重试和超时
+- 将 `chromium` 的安装拆成单独重试
+
+建议：
+
+- 优先在网络更稳定的机器上构建出镜像，再导出为 tar 交给生产机 `docker load`
+- 如果构建成功，部署前再次确认镜像架构是 `amd64/linux`
+
+#### 8.5 Windows 上的推荐 compose 片段
+
+```yaml
+services:
+  mail163-mcp:
+    image: 163mail-mcp:latest
+    platform: linux/amd64
+    container_name: 163mail-mcp
+    ports:
+      - "16161:16161"
+    environment:
+      MAIL163_USERNAME: your_account@163.com
+      MAIL163_PASSWORD: your_password
+      MAIL163_DEBUG_REPORT_ENABLED: "true"
+      MAIL163_DEBUG_REPORT_RECIPIENT: your_account@163.com
+    shm_size: "1gb"
+    volumes:
+      - mail163_browser_profile:/data/browser-profile
+      - ./attachments:/attachments
+    restart: unless-stopped
+
+volumes:
+  mail163_browser_profile:
+```
 
 ## 推荐启动方式
 
